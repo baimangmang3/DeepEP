@@ -267,6 +267,11 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_add_scalar(value[pair], value[pair], 1.0f, pairMask);
                 asc_div(value[pair], gate[pair], value[pair], pairMask);
                 asc_mul(value[pair], value[pair], up[pair], pairMask);
+                if constexpr (Smooth) {
+                    vector_bfloat16_t rounded;
+                    asc_float2bfloat16_rn(rounded, value[pair], pairMask, ASC_POSITION_EVEN);
+                    asc_bfloat162float(value[pair], rounded, pairMask, ASC_POSITION_EVEN);
+                }
                 if constexpr (ApplyRouteWeight) asc_mul(value[pair], value[pair], routeWeight[pair / 2], pairMask);
             }
 #pragma unroll

@@ -29,12 +29,35 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_table, bool shared_is_nz, c10::optional<torch::Tensor> x_fp4,
     c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp)
 {
+    const bool mlg_a4 = !is_a4w4_ && x_fp4.has_value();
+    TORCH_CHECK(x_fp4.has_value() == x_fp4_sf.has_value(), "Provide both routed FP4 data and scales");
     TORCH_CHECK(!(soft_clamp || rms_weight) || (use_optimized && optimized_tiling_ && !compute_replay_ && !urma_plan_ &&
                                                 !optimized_tiling_->panelPipeline),
                 "Extended epilogues require an ordinary optimized Wave plan");
-    TORCH_CHECK(!soft_clamp || (!is_a4w4_ && activation_clamp.has_value() &&
-                                optimized_tiling_->groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A8W4),
-                "Soft clamp requires A8W4 and a positive finite clamp");
+    TORCH_CHECK(!soft_clamp || (!is_a4w4_ && activation_clamp.has_value()),
+                "Soft clamp requires A8W4/A8W8/MLG-A4 and a positive finite clamp");
+    if (mlg_a4) {
+        TORCH_CHECK(!urma_plan_ && use_optimized && optimized_available() && !compute_replay_ && !timer &&
+                        !routed_table && !shared_table && !rms_weight && x_scales && shared_weight1 && soft_clamp &&
+                        activation_clamp && *activation_clamp == 7.0 && tiling_.h == 7168 &&
+                        (tiling_.epWorldSize == 8 || tiling_.epWorldSize == 16 || tiling_.epWorldSize == 32 ||
+                         tiling_.epWorldSize == 64) &&
+                        tiling_.topK == 8 && tiling_.hiddenDim == 6144 &&
+                        tiling_.moeExpertPerRank == 576U / tiling_.epWorldSize && tiling_.sharedExpertNum == 1 &&
+                        !optimized_tiling_->topkWeightsPrefetch && !optimized_tiling_->variableTokenCounts &&
+                        !optimized_tiling_->mlgDecodeEnabled && !optimized_tiling_->panelPipeline &&
+                        tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL,
+                    "Native A4 requires the independent MLG MTE plan, shared FP8, clamp7 and timer0");
+        CheckTensor(*x_fp4, 2, "x_fp4");
+        CheckTensor(*x_fp4_sf, 2, "x_fp4_sf");
+        TORCH_CHECK(x_fp4->device() == x.device() && x_fp4_sf->device() == x.device() &&
+                        x_fp4->scalar_type() == torch::kUInt8 &&
+                        x_fp4_sf->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                        x_fp4->sizes() == torch::IntArrayRef({int64_t(tiling_.bs), 3584}) &&
+                        x_fp4_sf->sizes() == torch::IntArrayRef({int64_t(tiling_.bs), 224}) &&
+                        weight1.scalar_type() == torch::kUInt8,
+                    "Invalid routed E2M1 data, E8M0 scales or FP4 weights");
+    }
     if (rms_weight) {
         CheckTensor(*rms_weight, 1, "rms_weight");
         TORCH_CHECK(rms_weight->device() == x.device() && rms_weight->scalar_type() == torch::kFloat32 &&
@@ -47,8 +70,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                         optimized_tiling_->peerChannels,
                     "LL requires prequantized inputs and direct prepared weights");
     }
-    TORCH_CHECK(x_fp4.has_value() == is_a4w4_ && x_fp4_sf.has_value() == is_a4w4_,
-                "Packed activation and scale must match the plan precision");
+    if (!mlg_a4) {
+        TORCH_CHECK(x_fp4.has_value() == is_a4w4_ && x_fp4_sf.has_value() == is_a4w4_,
+                    "Packed activation and scale must match the plan precision");
+    }
     if (urma_plan_) {
         last_launched_backend_ = "urma";
         return urma_plan_->forward(std::move(x), std::move(x_scales), std::move(topk_ids), std::move(topk_weights),
@@ -136,7 +161,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "weight_scales2 shape must be [local_experts, h, ceil(hiddenDim/2/64), 2]");
     TORCH_CHECK(x.device() == workspace_.device() && bs == tiling_.bs && h == tiling_.h &&
                     hidden == tiling_.hiddenDim && topk == tiling_.topK && experts == tiling_.moeExpertPerRank &&
-                    is_a8w4 == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
+                    (is_a8w4 && !mlg_a4) == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
                 "Input/device/weights differ from the prepared plan");
 
     if (is_a4w4_) {
@@ -159,7 +184,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     int64_t shared_experts = 0;
     bool shared_weight_fp8 = false;
     if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+        TORCH_CHECK(is_a8w4 || use_optimized, "A8W8 shared experts require the optimized kernel");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
@@ -262,7 +287,16 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         ss2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * shared_experts);
     }
     const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
-    if (use_optimized) {
+    if (mlg_a4) {
+        // Generic MX and A4_NZ have identical host workspace bounds. Actual
+        // packed rows are half width. Keep masks, scales and shared rows full.
+        local_opt_tiling.groupedMatmulMode = ::MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+        mega_moe_mlg_a4_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), opt(x_fp4), opt(x_fp4_sf),
+                                  ptr(context_), ptr(x), opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr,
+                                  w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
+                                  ptr(expert_tokens), ptr(workspace_), tiling, ffts_);
+        last_launched_backend_ = "mte_mlg_a4";
+    } else if (use_optimized) {
         // The compact Wave entry uses the runtime block count. Its LL panel
         // code is specific to 28 cores, so never select it for a 32-core LL plan.
         const bool compact = !optimized_tiling_->panelPipeline && optimized_tiling_->compactWave;

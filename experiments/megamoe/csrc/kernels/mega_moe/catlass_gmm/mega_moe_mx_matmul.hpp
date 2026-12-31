@@ -88,7 +88,7 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>,
-        NativeFP4>;
+        NativeFP4 && !Config::IS_WEIGHT_NZ>;
 #if DEEPEP_MEGAMOE_WAVE_28
     static constexpr bool UNIT_FLAG = true;
     static constexpr bool GATE_UP = Projection == SharedProjection::GateUp;
@@ -105,9 +105,8 @@ class CatlassMxMatmul {
 #endif
 
 public:
-    static_assert(!NativeFP4 || (!Config::IS_WEIGHT_NZ && Catlass::SizeOfBits<A>::value == 4U &&
-                                 Catlass::SizeOfBits<B>::value == 4U),
-                  "A4W4 requires packed ND tensors");
+    static_assert(!NativeFP4 || (Catlass::SizeOfBits<A>::value == 4U && Catlass::SizeOfBits<B>::value == 4U),
+                  "A4W4 requires packed FP4 tensors");
 #if DEEPEP_MEGAMOE_WAVE_28
     // The FP4 wave uses an M128 shared gate/up block and an M256 down
     // block. Increase K per FP8 load without changing the L0 instruction shape.
@@ -132,7 +131,8 @@ private:
     static constexpr uint32_t SCALE_STRIPS = NativeFP4 ? (Arch::L1_SIZE - OPERANDS) / FP4_SCALES : 2U;
 
 private:
-    using Policy = Catlass::Gemm::MmadMx<Arch, !NativeFP4, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
+    static constexpr bool UNIT_FLAG = !NativeFP4 || Config::IS_WEIGHT_NZ;
+    using Policy = Catlass::Gemm::MmadMx<Arch, UNIT_FLAG, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
     using L1 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L1K>>;
     using L0 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L0K>>;
 #endif
@@ -169,8 +169,8 @@ public:
         // The MMAD unit flag protects L0C reuse. Drain the final write before releasing the context.
         if constexpr (UNIT_FLAG) {
 #else
-        // FP4 disables unit flags. Block drains FIX_M for every L0C slot.
-        if constexpr (!NativeFP4) {
+        // ND FP4 disables unit flags. Block drains FIX_M for every L0C slot.
+        if constexpr (UNIT_FLAG) {
 #endif
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);

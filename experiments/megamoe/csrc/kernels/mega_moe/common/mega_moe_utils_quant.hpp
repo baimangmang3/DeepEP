@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 /*!
@@ -82,6 +90,60 @@ __simd_callee__ inline void InclusivePrefixSumInt32(__ubuf__ int32_t* values, ui
 
     AscendC::Reg::Arange(laneIndexReg, 0);
     AscendC::Reg::Duplicate(carryReg, 0, fullMask);
+    // One vector per expert for EP64. Source-lane permutations are
+    // identical across all experts. Retain the general partial-vector path.
+    if (ELEMENTS_PER_VECTOR == 64U && elementCount == 576U) {
+        AscendC::Reg::RegTensor<int32_t> idx1;
+        AscendC::Reg::MaskReg mask1;
+        AscendC::Reg::Adds(idx1, laneIndexReg, -1, fullMask);
+        AscendC::Reg::Maxs(idx1, idx1, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask1, laneIndexReg, 1, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx2;
+        AscendC::Reg::MaskReg mask2;
+        AscendC::Reg::Adds(idx2, laneIndexReg, -2, fullMask);
+        AscendC::Reg::Maxs(idx2, idx2, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask2, laneIndexReg, 2, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx4;
+        AscendC::Reg::MaskReg mask4;
+        AscendC::Reg::Adds(idx4, laneIndexReg, -4, fullMask);
+        AscendC::Reg::Maxs(idx4, idx4, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask4, laneIndexReg, 4, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx8;
+        AscendC::Reg::MaskReg mask8;
+        AscendC::Reg::Adds(idx8, laneIndexReg, -8, fullMask);
+        AscendC::Reg::Maxs(idx8, idx8, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask8, laneIndexReg, 8, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx16;
+        AscendC::Reg::MaskReg mask16;
+        AscendC::Reg::Adds(idx16, laneIndexReg, -16, fullMask);
+        AscendC::Reg::Maxs(idx16, idx16, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask16, laneIndexReg, 16, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx32;
+        AscendC::Reg::MaskReg mask32;
+        AscendC::Reg::Adds(idx32, laneIndexReg, -32, fullMask);
+        AscendC::Reg::Maxs(idx32, idx32, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask32, laneIndexReg, 32, fullMask);
+        AscendC::Reg::Duplicate(shiftedIndexReg, 63, fullMask);
+        for (uint32_t off = 0; off < elementCount; off += 64U) {
+            AscendC::Reg::LoadAlign(prefixReg, values + off);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx1));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask1);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx2));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask2);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx4));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask4);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx8));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask8);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx16));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask16);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx32));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask32);
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, carryReg, fullMask);
+            AscendC::Reg::StoreAlign(values + off, prefixReg, fullMask);
+            AscendC::Reg::Gather(carryReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(shiftedIndexReg));
+        }
+        return;
+    }
     for (uint32_t vectorOffset = 0U; vectorOffset < elementCount; vectorOffset += ELEMENTS_PER_VECTOR) {
         uint32_t validCount = elementCount - vectorOffset;
         validCount = validCount < ELEMENTS_PER_VECTOR ? validCount : ELEMENTS_PER_VECTOR;
@@ -487,8 +549,7 @@ __aicore__ inline int32_t WaitUntilGmFlagIsNonZero(__gm__ int32_t* flagAddr)
  * 的 Dispatch 数据就绪依赖由 WaitForGmm1InputReady 处理。
  */
 __aicore__ inline int32_t WaitForMoeExpertTokenCountReady(GM_ADDR tokenCountReadyFlagWorkspace,
-                                                          const BlockWorkspaceContext& countWorkspace,
-                                                          uint32_t expertIdx)
+                                                       const BlockWorkspaceContext& countWorkspace, uint32_t expertIdx)
 {
     __gm__ int32_t* tokenCountReadyFlag = reinterpret_cast<__gm__ int32_t*>(tokenCountReadyFlagWorkspace) +
                                           static_cast<uint64_t>(expertIdx) * countWorkspace.blockNum * INT_CACHELINE +

@@ -1,10 +1,18 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #pragma once
 #include "mega_moe_gmm2_combine_quant.hpp"
 
-// MX projections use FP8 weights or packed ND FP4 weights.
+// A8W8 的 MX 计算实现。W4A8 不包含此文件，不在主路径继续做权重类型分派。
 namespace MegaMoeOptimizedImpl {
 namespace GmmKernel {
 template <typename BlockMmad, bool IsShared, bool NotifyCombineTileReady = false, typename WorkSet, typename Config>
@@ -35,9 +43,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
-        OptimizedAscendTimerTileScope tile(
-            gmmAddrInfo.timer, IsShared ? OptimizedAscendTimer::AIC_SHARED_GMM2 : OptimizedAscendTimer::AIC_GMM2, mLoc,
-            nLoc, Get<M_VALUE>(actualShape));
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
         // current tile's address calculation is not inserted into the compute critical path.
@@ -74,13 +79,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
 #endif
         if constexpr (NotifyCombineTileReady && !IsShared) {
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
-            if (gmmAddrInfo.a4TileEvents) {
-                A4Gmm2Completion::Publish((*gmTileSequence)++);
-            } else {
-                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-                AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
-            }
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
         } else if constexpr (IsShared) {
 #if DEEPEP_MEGAMOE_WAVE_28
             completion.Record(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter, deferShared, loopIdx == startLoopIdx);
@@ -227,24 +228,24 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
 
 template <typename GenericElementA, typename QuantScaleType, uint32_t Gmm1TileM, bool IsShared,
           bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
-__aicore__ inline void RunGmm2Mx(const GmmExecutionConfig& gmmConfig, const GMMAddrInfo& gmmAddrInfo,
-                                 const ProblemShape& problemShape, GmmRuntimeState& runtimeState,
-                                 void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false,
-                                 uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
-                                 int32_t* gmTileSequence = nullptr)
+__aicore__ inline void RunGmm2A8W8(const GmmExecutionConfig& gmmConfig, const GMMAddrInfo& gmmAddrInfo,
+                                   const ProblemShape& problemShape, GmmRuntimeState& runtimeState,
+                                   void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false,
+                                   uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
+                                   int32_t* gmTileSequence = nullptr)
 {
-    if constexpr (PackedElementTraits<GenericElementA>::ELEMENTS_PER_BYTE == 1U) {
-        if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
-            RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true,
-                           Gmm1TileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
-                problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
-                allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
-            return;
-        }
+    // Shared FP8 projections are prepared as NZ independently of the routed ND layout.
+    if (IsShared || gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
+        gmmConfig.groupedMatmulMode == ::MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ) {
+        RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true, Gmm1TileM,
+                       IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
+            problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+            allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+    } else {
+        RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false, Gmm1TileM,
+                       IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
+            problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+            allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
     }
-    RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false, Gmm1TileM,
-                   IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
-        problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
-        allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
 }
 }  // namespace MegaMoeOptimizedImpl

@@ -57,12 +57,17 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
     const uint32_t experts = t.epWorldSize * t.moeExpertPerRank;
     const uint32_t base = experts / route_cores;
     const bool rail = optimized::UseDecodeRailRouting(&t);
+    // The EP64 local fast path needs one full row per local expert. Other MLG
+    // EP layouts use the rail relay path and keep the ordinary route capacity.
+    const bool local_mlg = optimized::UseMlgDecode(&t) && t.epWorldSize == 64U && t.moeExpertPerRank == 9U;
+    const uint32_t compact_items =
+        local_mlg ? t.moeExpertPerRank * AlignUp(t.bs, uint32_t{optimized::INT32_PER_256B}) : 0U;
     t.sendMaskCoreCountWithExtraExpert = experts % route_cores;
     using Config = MegaMoeOptimized::MegaMoeSendMaskBufferConfig;
     t.sendMaskConfigForCoreWithExtraExpert =
-        quantized_buffers::SendMaskConfig<Config>(t, fixed, rail ? max_experts : base + 1U, ub);
+        quantized_buffers::SendMaskConfig<Config>(t, fixed, rail ? max_experts : base + 1U, ub, compact_items);
     t.sendMaskConfigForCoreWithoutExtraExpert =
-        quantized_buffers::SendMaskConfig<Config>(t, fixed, rail ? max_experts : base, ub);
+        quantized_buffers::SendMaskConfig<Config>(t, fixed, rail ? max_experts : base, ub, compact_items);
 }
 
 void ConfigureWave(MegaMoeOptimized::MegaMoeOptimizedTilingData& t, uint32_t bs, const PlatformInfo& platform,
@@ -205,6 +210,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.compactWave = Is28Core(platform) || banked;
     ConfigureWave(t, bs, platform, is_a8w4, is_a4w4);
     t.numMaxTokensPerRank = max_tokens;
+    t.mlgDecodeEnabled = (!t.compactWave && !is_a4w4 && optimized::SelectMlgDecode(&t)) ? 1U : 0U;
     // Use the agreed upper bound, never a rank-local BS, to move the return
     // base and select the extra handshake. Short calls keep the old offsets.
     if (t.compactWave) {
@@ -230,6 +236,20 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                     "A4W4 dispatch cannot fit an aligned route batch below the GMM1 tile");
         optimized::LimitRouteBatch(t.dispatchBufferConfig,
                                    optimized::RouteBatchCapacity(Layout::A4DispatchLimit - fixed), max_tokens);
+    } else if (optimized::UseMlgDecode(&t)) {
+        // LoadMteExpertCounts stages padded source-major counts here. Preserve the
+        // epoch-checked words through dispatch so short routes need no scalar GM reload.
+        auto& cfg = t.dispatchBufferConfig;
+        const auto words = static_cast<int32_t>(world * optimized::CalcMteExpertCountRankStride(local_experts));
+        if (cfg.routeItemsPerBatch < words) {
+            const auto ub = optimized::MakeAiv1ResidentUbLayout(
+                h, world, local_experts, words, cfg.bufferCount, cfg.copyBufferBytes,
+                optimized::Aiv1AsyncEvents::CombineSlots);
+            if (ub.valid && ub.end <= platform.ub && ub.end <= 256U * 1024U) {
+                cfg.routeItemsPerBatch = words;
+                cfg.routeBatchCount = static_cast<int32_t>(CeilDiv(max_tokens, static_cast<uint32_t>(words)));
+            }
+        }
     } else if (is_a8w4) {
         optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
                                    optimized::Aiv1AsyncEvents::CombineSlots);

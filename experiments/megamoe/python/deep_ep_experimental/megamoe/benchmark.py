@@ -15,7 +15,7 @@ from .timer.w4a8.__main__ import parse_ranks
 from .performance import alignment_config, collect_profile, enqueue_batch, summarize_rounds
 
 
-def load_config(name, bs_values=None):
+def load_config(name, bs_values=None, num_experts=None):
     path = Path(name)
     if not path.is_file():
         path = files(__package__).joinpath("configs", name + ".json")
@@ -40,6 +40,10 @@ def load_config(name, bs_values=None):
         raise ValueError("Model must specify H, intermediate width, global experts, top-k and shared experts")
     if bs_values is not None:
         config["bs_values"] = [int(part) for part in bs_values.split(",")]
+    if num_experts is not None:
+        if type(num_experts) is not int or num_experts <= 0:
+            raise ValueError("num_experts override must be a positive integer")
+        config["model"] = dict(config["model"], num_experts=num_experts)
     batches = config["bs_values"]
     if (
         not batches
@@ -245,6 +249,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Override batch sizes, e.g. 96,4096")
+    parser.add_argument(
+        "--num-experts",
+        type=int,
+        help="Override global routed expert count for the generic MegaMoE path; must divide EP size",
+    )
     parser.add_argument("--capacity", type=int, help="Shared SymmBuffer capacity used for route-weight selection")
     parser.add_argument(
         "--variable-token-counts",
@@ -277,7 +286,7 @@ def main():
     parser.add_argument("--clock-align", choices=(0, 1), type=int, default=0)
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     args = parser.parse_args()
-    config = load_config(args.config, args.bs_values)
+    config = load_config(args.config, args.bs_values, args.num_experts)
     if args.route_weight_before_quant is not None:
         config["route_weight_before_quant"] = args.route_weight_before_quant
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
